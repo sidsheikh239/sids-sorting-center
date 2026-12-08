@@ -40,7 +40,7 @@ try:
 except Exception:  # pragma: no cover
     keyring = None
 
-VERSION = "5.2"
+VERSION = "5.3"
 KEEP_DAYS = 14  # only emails/parcels from the last 2 weeks onwards
 APP_NAME = "SID's Sorting Center"
 UPDATE_REPO = "sidsheikh239/sids-sorting-center"   # where "Check for updates" looks (public GitHub repo)
@@ -945,6 +945,31 @@ def narvar_status(tracking: str, carrier: str = "royalmail-is") -> tuple[str, st
     return parse_narvar_lines(lines)
 
 
+def canonical_day(day: str) -> str:
+    """'Monday, December 7' / 'Mon 07 Dec' / '7 Dec' -> 'Mon 07 Dec' (one spelling per scan day)."""
+    words = re.findall(r"[A-Za-z]+|\d+", day or "")
+    wd = next((w[:3].title() for w in words if w[:3].lower() in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")), "")
+    mon = next((w[:3].title() for w in words if w[:3].lower() in
+                ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")), "")
+    num = next((w for w in words if w.isdigit()), "")
+    if not (mon and num):
+        return (day or "").strip()
+    return " ".join(x for x in (wd, f"{int(num):02d}", mon) if x)
+
+
+def scan_id(detail: str) -> str:
+    """What makes a tracking scan unique: its text plus its time, written one way.
+    The tracking page says 'Today 23:12' before midnight and 'Monday, December 7 23:12'
+    after it; both are the same scan and must give the same id."""
+    text = (detail or "").strip()
+    m = re.search(r"\(([^()]*?)\s+(\d{1,2}):(\d{2})\)\s*$", text)
+    if m and re.search(r"[A-Za-z]", m.group(1)) and re.search(r"\d", m.group(1)):
+        day = canonical_day(m.group(1))
+        day = re.sub(r"^[A-Za-z]{3} ", "", day)   # weekday adds nothing once day + month are known
+        text = text[:m.start()].rstrip() + f" ({day} {int(m.group(2)):02d}:{m.group(3)})"
+    return re.sub(r"\s+", " ", text).lower()
+
+
 WHEN_RE = re.compile(r"^(today|yesterday|(?:mon|tues|wednes|thurs|fri|satur|sun)day,?\s+[a-z]+\s+\d{1,2})\s+(\d{1,2}:\d{2})\s*\|?\s*(.*)$", re.I)
 
 
@@ -972,7 +997,9 @@ def parse_narvar_lines(lines: list[str]) -> tuple[str, str] | None:
                     day = today.strftime("%a %d %b")
                 elif day.lower() == "yesterday":
                     day = datetime.fromtimestamp(today.timestamp() - 86400).strftime("%a %d %b")
-                when = f"{day} {tm}"
+                else:  # 'Monday, December 7' -> 'Mon 07 Dec', the same text 'Today' gave before midnight
+                    day = canonical_day(day)
+                when = f"{day} {int(tm.split(':')[0]):02d}:{tm.split(':')[1]}"
             else:
                 event = lines[k + 1].strip()
             break
@@ -1579,6 +1606,14 @@ class Tracker:
                 p.sent = [k for k in p.sent if not (k.startswith("stage:") and k != "stage:Shipped") and not k.startswith("scan:")]
                 p.stage, p.rm_status, p.detail = "Shipped", "", "Re-checking tracking page"
                 self.quiet_once = True
+        for p in self.parcels.values():  # up to 5.2 the same scan was logged twice around midnight
+            dedup = []
+            for h in p.history:
+                if dedup and h.get("source") == "page" and dedup[-1].get("stage") == h.get("stage") \
+                        and scan_id(dedup[-1].get("detail", "")) == scan_id(h.get("detail", "")):
+                    continue
+                dedup.append(h)
+            p.history = dedup
         for p in self.parcels.values():  # re-sort earlier guesses with the current rules
             self._resort(p)
         for p in self.parcels.values():  # parcels saved by older versions: remember what was already alerted
@@ -1721,8 +1756,9 @@ class Tracker:
         if stage_rank(stage) < stage_rank(p.stage):
             return False
         stage_key, scan_key = f"stage:{stage}", f"scan:{detail}"
+        seen_scans = {scan_id(k[5:]) for k in p.sent if k.startswith("scan:")}
         new_stage = stage_rank(stage) > stage_rank(p.stage) or stage_key not in p.sent
-        new_scan = source == "page" and scan_key not in p.sent
+        new_scan = source == "page" and scan_id(detail) not in seen_scans
         if source == "page":
             p.rm_status = detail
         if not (new_stage or new_scan):
