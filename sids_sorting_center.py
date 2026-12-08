@@ -40,7 +40,7 @@ try:
 except Exception:  # pragma: no cover
     keyring = None
 
-VERSION = "5.3"
+VERSION = "5.4"
 KEEP_DAYS = 14  # only emails/parcels from the last 2 weeks onwards
 APP_NAME = "SID's Sorting Center"
 UPDATE_REPO = "sidsheikh239/sids-sorting-center"   # where "Check for updates" looks (public GitHub repo)
@@ -854,6 +854,13 @@ CARDMARKET_URL = "https://www.cardmarket.com/en/Pokemon/Products/Search?searchSt
 RM_URL = "https://api.royalmail.net/mailpieces/v2/{}/events"
 REDELIVERY_URL = "https://www.royalmail.com/receiving-mail/redelivery"
 NARVAR_URL = "https://pokemoncenter.narvar.com/pokemoncenter/tracking/{carrier}?tracking_numbers={tracking}&locale=en_GB"
+PAGE_MIN_GAP = 60 * 60          # each parcel's tracking page is read at most once an hour
+PAGE_PAUSE_FIRST = 60 * 60      # when the page refuses us (403/429): wait 1 h, then 2, 4, up to 6 h
+PAGE_PAUSE_MAX = 6 * 60 * 60
+
+
+class PageBlocked(RuntimeError):
+    """The tracking page refused requests (403/429). We wait; we never try to get around it."""
 
 
 def stage_from_text(text: str, location: str = "") -> str:
@@ -929,11 +936,12 @@ def narvar_status(tracking: str, carrier: str = "royalmail-is") -> tuple[str, st
     (the 'track your parcel' link in their shipping email). No sign-up needed."""
     r = requests.get(
         NARVAR_URL.format(carrier=carrier or "royalmail-is", tracking=tracking),
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                               "Chrome/130.0 Safari/537.36",
+        headers={"User-Agent": f"SIDsSortingCenter/{VERSION} (personal parcel tracker; one check per parcel per hour)",
                  "Accept-Language": "en-GB,en;q=0.9"},
         timeout=25,
     )
+    if r.status_code in (403, 429):
+        raise PageBlocked(f"{r.status_code} {r.reason}")
     r.raise_for_status()
     lines = [l for l in html_to_lines(r.text) if l]
     try:  # diagnostics: what the tracking page said (stays on this PC)
@@ -1592,6 +1600,8 @@ class Tracker:
         self.parcels: dict[str, Parcel] = {k: Parcel(**{f: v[f] for f in v if f in Parcel.__dataclass_fields__})
                                            for k, v in raw.items()}
         self.page_errors = 0
+        self.page_pause_until = 0.0   # tracking page refused us: no page reads until then
+        self.page_pause_len = 0
         self.first_run = not raw
         for p in self.parcels.values():  # older versions had a single "In transit" stage
             if p.stage == "In transit":
@@ -1851,13 +1861,23 @@ class Tracker:
 
         # 2) Latest Royal Mail scan for parcels still moving
         cid, csec = cfg.get("rm_id", ""), cfg.get("rm_secret", "")
-        live = errors = 0
+        live = errors = oks = 0
         last_err = ""
+        blocked = ""
+        use_page = not (cid and csec) and not cfg.get("ship24")
+        paused = use_page and time.time() < self.page_pause_until
         for p in list(self.parcels.values()):
             if p.done:
                 continue
             live += 1
-            p.last_checked = now_iso()
+            if paused or blocked:
+                continue
+            if use_page and p.last_checked:
+                try:
+                    if time.time() - datetime.fromisoformat(p.last_checked).timestamp() < PAGE_MIN_GAP:
+                        continue
+                except ValueError:
+                    pass
             try:
                 if cid and csec:
                     res = royal_mail_status(p.tracking, cid, csec)
@@ -1865,15 +1885,27 @@ class Tracker:
                     res = ship24_status(p.tracking, cfg["ship24"])
                 else:
                     res = narvar_status(p.tracking, p.carrier)
+                p.last_checked = now_iso()
+                oks += 1
                 if res:
                     self._advance(p, res[0], res[1], now_iso(), cfg, source="page")
                 elif not p.rm_status:
                     p.rm_status = "No Royal Mail scans yet"
+            except PageBlocked as e:
+                # Stop at the first refusal: no more requests this round, then wait longer each time.
+                blocked = str(e)
+                self.page_pause_len = min(PAGE_PAUSE_MAX, self.page_pause_len * 2 or PAGE_PAUSE_FIRST)
+                self.page_pause_until = time.time() + self.page_pause_len
+                self.notify("error", f"Tracking page refused the check ({e}). Pausing page checks until "
+                                     f"{datetime.fromtimestamp(self.page_pause_until):%H:%M}; email updates still come in.")
+                continue
             except Exception as e:
                 errors += 1
                 last_err = str(e)
                 self.notify("error", f"Tracking check failed for {p.tracking}: {e}")
             time.sleep(2)
+        if oks and not blocked:
+            self.page_pause_len = 0   # page answered normally again
         self.page_errors = errors if live and errors == live else 0
 
         self.check_stuck(cfg)
@@ -1887,6 +1919,10 @@ class Tracker:
                                 "Discord alerts start from the next change.")
             self.first_run = False
         self.save()
+        if blocked or paused:
+            raise PageBlocked(f"Pokémon Center's tracking page is refusing checks from this PC ({blocked or 'still paused'}). "
+                              f"Page checks paused until {datetime.fromtimestamp(self.page_pause_until):%H:%M}; "
+                              "updates from Pokémon Center emails still come through.")
         if self.page_errors:
             raise RuntimeError(f"Couldn't read the tracking page for any of {live} parcels ({last_err[:150]})")
 
@@ -4092,6 +4128,8 @@ def run_gui():
             health["alerted"] = True
             hint = ("Your Gmail app password may have changed: open Settings and click Test IMAP login."
                     if "IMAP" in problem or "LOGIN" in problem.upper() else
+                    "The tracker is waiting it out and checking less often. It will tell you when the page works again."
+                    if "refusing checks" in problem else
                     "Check the PC is online. If it keeps happening, the tracking page may have changed.")
             events.put(("alert", f"Tracker problem\n{problem[:150]}"))
             if hook:
