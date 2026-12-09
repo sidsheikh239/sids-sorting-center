@@ -40,7 +40,7 @@ try:
 except Exception:  # pragma: no cover
     keyring = None
 
-VERSION = "5.4"
+VERSION = "5.5"
 KEEP_DAYS = 14  # only emails/parcels from the last 2 weeks onwards
 APP_NAME = "SID's Sorting Center"
 UPDATE_REPO = "sidsheikh239/sids-sorting-center"   # where "Check for updates" looks (public GitHub repo)
@@ -855,8 +855,8 @@ RM_URL = "https://api.royalmail.net/mailpieces/v2/{}/events"
 REDELIVERY_URL = "https://www.royalmail.com/receiving-mail/redelivery"
 NARVAR_URL = "https://pokemoncenter.narvar.com/pokemoncenter/tracking/{carrier}?tracking_numbers={tracking}&locale=en_GB"
 PAGE_MIN_GAP = 60 * 60          # each parcel's tracking page is read at most once an hour
-PAGE_PAUSE_FIRST = 60 * 60      # when the page refuses us (403/429): wait 1 h, then 2, 4, up to 6 h
-PAGE_PAUSE_MAX = 6 * 60 * 60
+PAGE_PAUSE_FIRST = 60 * 60      # when the page refuses us (403/429): one try an hour (user's choice)
+PAGE_PAUSE_MAX = 60 * 60
 
 
 class PageBlocked(RuntimeError):
