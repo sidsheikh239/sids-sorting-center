@@ -40,7 +40,7 @@ try:
 except Exception:  # pragma: no cover
     keyring = None
 
-VERSION = "5.5"
+VERSION = "5.6"
 KEEP_DAYS = 14  # only emails/parcels from the last 2 weeks onwards
 APP_NAME = "SID's Sorting Center"
 UPDATE_REPO = "sidsheikh239/sids-sorting-center"   # where "Check for updates" looks (public GitHub repo)
@@ -54,6 +54,7 @@ SUMMARY_FILE = DATA_DIR / "summary.json"   # when the last daily summary went ou
 PHOTOS_DIR = DATA_DIR / "Delivery photos"   # Royal Mail delivery photos, named <tracking>.png/.jpg
 PHOTOS_SENT_FILE = DATA_DIR / "photos_sent.json"   # photos already posted to Discord
 PHOTO_HOLD_FILE = DATA_DIR / "photo_hold.json"   # Delivered alerts waiting for their photo
+REMOVED_FILE = DATA_DIR / "removed.json"   # trackings you removed: never added back by the email check
 PHOTO_WAIT_HOURS = 65 / 60   # Claude's hourly check fetches the photo; after 65 min the alert goes without one
 AUTO_FETCH = False   # the app opening Royal Mail itself: Royal Mail answers automated browsers with 'Access Denied'
 PHOTO_RETRY_MIN = (0, 5, 15, 30, 50)   # minutes after delivery when the app tries Royal Mail again
@@ -229,7 +230,7 @@ def backup_data(force: bool = False) -> Path | None:
     if dest.exists() and not force:
         return None
     dest.mkdir(parents=True, exist_ok=True)
-    for f in (STATE_FILE, ARCHIVE_FILE, SETTINGS_FILE, SUMMARY_FILE, DATA_DIR / "purchases.json"):
+    for f in (STATE_FILE, ARCHIVE_FILE, SETTINGS_FILE, SUMMARY_FILE, DATA_DIR / "purchases.json", REMOVED_FILE):
         if f.exists():
             shutil.copy2(f, dest / f.name)
     olds = sorted(d for d in BACKUP_DIR.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name))
@@ -782,6 +783,7 @@ def scan_purchases(cfg: dict, log=lambda msg: None) -> tuple[int, int]:
         meta.pop("scanned", None)   # read the whole year again with the better reader
     days = PURCHASE_DAYS if meta.get("scanned") else PURCHASE_DAYS_FIRST
     orders = data.setdefault("orders", {})
+    removed_stores = set(meta.get("removed_stores", []))
     debug = []
     cancels = []
     new = 0
@@ -802,6 +804,8 @@ def scan_purchases(cfg: dict, log=lambda msg: None) -> tuple[int, int]:
             continue
         old = orders.get(k)
         if old is None:
+            if p["store"] in removed_stores:   # you removed this whole store: keep new orders out of sight
+                p["hidden"] = True
             orders[k] = p
             new += 1
             if new % 10 == 0:   # save as it goes, so orders show up while a long first scan runs
@@ -824,6 +828,13 @@ def scan_purchases(cfg: dict, log=lambda msg: None) -> tuple[int, int]:
                 log(f"Purchases: {store} order {m[1].upper()} was cancelled, hidden")
     meta["scanned"] = now_iso()
     meta["parser"] = PARSER_VERSION
+    # orders you removed, restored or edited in the app while this scan ran win over what the scan read
+    current = load_json(PURCHASES_FILE, {})
+    for k, o in (current.get("orders") or {}).items():
+        if o.get("edited"):
+            orders[k] = o
+    if "removed_stores" in (current.get("_meta") or {}):
+        meta["removed_stores"] = current["_meta"]["removed_stores"]
     save_json(PURCHASES_FILE, data)
     try:
         save_json(Path(__file__).with_name("purchases_debug.json"), debug[:250])
@@ -1609,6 +1620,7 @@ class Tracker:
                 p.stage = stage_from_text(scan) if scan else "Shipped"
         self.quiet_once = False
         self.held = load_json(PHOTO_HOLD_FILE, {})   # tracking -> {title, detail, at}
+        self.removed = load_json(REMOVED_FILE, {})   # tracking -> parcel as it was when you removed it
         for p in self.parcels.values():  # v2.0-2.3 misread the tracking page: start those parcels again
             bad = p.rm_status and ("Show Full History" in p.rm_status or p.rm_status.startswith("Tracking Number:")
                                    or re.match(r"(?i)today \d", p.rm_status))
@@ -1647,6 +1659,32 @@ class Tracker:
                 arch[p.tracking] = asdict(p)
             save_json(ARCHIVE_FILE, arch)
         self.notify("info", f"Moved {len(parcels)} parcel(s) older than {KEEP_DAYS} days to History.")
+
+    def remove(self, tracking: str) -> bool:
+        """Take a tracking off the list for good: the email check won't add it back. Restore brings it back."""
+        with self.lock:
+            p = self.parcels.pop(tracking, None)
+            if p is None:
+                return False
+            self.removed[tracking] = dict(asdict(p), removed_at=now_iso())
+            save_json(REMOVED_FILE, self.removed)
+            if self.held.pop(tracking, None) is not None:
+                save_json(PHOTO_HOLD_FILE, self.held)
+        self.save()
+        return True
+
+    def restore(self, tracking: str) -> bool:
+        with self.lock:
+            v = self.removed.pop(tracking, None)
+            if v is None:
+                return False
+            try:
+                self.parcels[tracking] = Parcel(**{f: v[f] for f in v if f in Parcel.__dataclass_fields__})
+            except TypeError:
+                pass
+            save_json(REMOVED_FILE, self.removed)
+        self.save()
+        return True
 
     def history_parcels(self) -> list:
         out = []
@@ -1818,6 +1856,8 @@ class Tracker:
                 if not found:
                     self.notify("error", f"No tracking number found in '{subject}' ({local_time(date_iso)})")
                 for p in found:
+                    if p.tracking in self.removed:   # you removed this one
+                        continue
                     if not p.name:
                         self.notify("error", f"Couldn't read the shipping address in '{subject}' ({local_time(date_iso)})")
                     old = self.parcels.get(p.tracking)
@@ -2579,6 +2619,8 @@ def run_gui():
         chip_widgets[name] = w
     chip_count = tk.Label(chips, text="", bg=BG, fg=MUTED, font=(FONT, 9))
     chip_count.pack(side="right")
+    removed_link = tk.Label(chips, text="", bg=BG, fg=MUTED, font=(FONT, 9, "underline"), cursor="hand2")
+    removed_link.pack(side="right", padx=(0, 12))
 
     # ---- Activity log
     log_card = card(dash)
@@ -2650,6 +2692,8 @@ def run_gui():
     open_btn.pack(side="left")
     copy_btn = button(d_btns, "⧉  Copy number", RAISED, size=9, pady=6)
     copy_btn.pack(side="left", padx=6)
+    remove_btn = button(d_btns, "🗑  Remove", "#555B75", size=9, pady=6)
+    remove_btn.pack(side="right")
     notes_row = tk.Frame(d_body, bg=PANEL)
     notes_row.pack(side="bottom", fill="x", pady=(8, 0), before=d_btns)
     paid_var, handed_var, note_var = tk.BooleanVar(), tk.BooleanVar(), tk.StringVar()
@@ -2834,6 +2878,51 @@ def run_gui():
                             "The photo only shows if the postie took one.")
             webbrowser.open(RM_TRACK_URL.format(p.tracking))
 
+    def remove_parcel():
+        p = selected()
+        if not p:
+            return
+        if not messagebox.askyesno(APP_NAME, f"Remove {p.tracking} ({p.name or 'no name'}) from your list?\n\n"
+                                   "It won't come back from your emails and won't send any more alerts.\n"
+                                   "You can bring it back with  ↩ Removed  above the table."):
+            return
+        if tracker.remove(p.tracking):
+            add_log("info", f"Removed {p.tracking}")
+            show_parcel(None)
+            refresh_table()
+
+    def show_removed():
+        win = tk.Toplevel(root)
+        win.title(f"{APP_NAME} · Removed trackings")
+        win.configure(bg=BG)
+        win.geometry("620x360")
+        tk.Label(win, text="Removed trackings", bg=BG, fg=ON, font=(FONT, 12, "bold")).pack(anchor="w", padx=12, pady=(10, 4))
+        rt = ttk.Treeview(win, columns=("tracking", "name", "status", "when"), show="headings", selectmode="browse")
+        for c, w, t in [("tracking", 120, "TRACKING"), ("name", 140, "NAME"), ("status", 220, "LAST STATUS"), ("when", 110, "REMOVED")]:
+            rt.heading(c, text=t, anchor="w")
+            rt.column(c, width=w, anchor="w")
+        rt.pack(fill="both", expand=True, padx=12)
+
+        def fill():
+            rt.delete(*rt.get_children())
+            for t, v in sorted(tracker.removed.items(), key=lambda kv: kv[1].get("removed_at", ""), reverse=True):
+                rt.insert("", "end", iid=t, values=(t, v.get("name", ""), v.get("rm_status") or v.get("detail", ""),
+                                                   local_time(v.get("removed_at", ""))))
+
+        def restore():
+            sel = rt.selection()
+            if sel and tracker.restore(sel[0]):
+                add_log("info", f"Restored {sel[0]}")
+                fill()
+                refresh_table()
+
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=12, pady=10)
+        button(bar, "↩  Restore", "#2BE38B", restore, size=9, pady=5).pack(side="left")
+        fill()
+
+    remove_btn.configure(command=remove_parcel)
+    removed_link.bind("<Button-1>", lambda e: show_removed())
     photo_btn.configure(command=delivery_photo)
     photo_thumb.bind("<Button-1>", lambda e: delivery_photo())
     rebook_btn.configure(command=rebook)
@@ -2899,6 +2988,7 @@ def run_gui():
             for p, vals in rows:
                 table.insert("", "end", iid=p.tracking, tags=(p.stage,), values=vals)
         ps = list(tracker.parcels.values())
+        removed_link.configure(text=f"↩ Removed ({len(tracker.removed)})" if tracker.removed else "")
         stat_vars["total"].set(str(len(ps)))
         c = tracker.counts()
         for k in ("waiting", "hub", "moving", "ofd", "delivered"):
@@ -3029,10 +3119,14 @@ def run_gui():
     def visible_orders():
         q = p_search.get().strip().lower()
         out = []
+        removed_view = pur["store"] == REMOVED_CHIP
         for k, o in orders().items():
-            if o.get("hidden"):
+            if removed_view:
+                if not o.get("hidden") or o.get("cancelled"):
+                    continue
+            elif o.get("hidden"):
                 continue
-            if pur["store"] != "All" and o.get("store") != pur["store"]:
+            elif pur["store"] != "All" and o.get("store") != pur["store"]:
                 continue
             if q and q not in (o.get("store", "") + " " + o.get("order", "") + " " + o.get("subject", "") + " " +
                                " ".join(it["name"] for it in o.get("items", []))).lower():
@@ -3041,8 +3135,31 @@ def run_gui():
         out.sort(key=lambda kv: kv[1].get("date", ""), reverse=True)
         return out
 
+    REMOVED_CHIP = "🗑 Removed"
+
     def save_purchases():
         save_json(PURCHASES_FILE, pur["data"])
+        try:
+            pur["mt"] = PURCHASES_FILE.stat().st_mtime
+        except OSError:
+            pass
+
+    def remove_store(store):
+        group = [o for o in orders().values() if o.get("store") == store and not o.get("hidden")]
+        if not group or not messagebox.askyesno(
+                APP_NAME, f"Remove all {len(group)} {store} order{'s' if len(group) != 1 else ''} "
+                          f"({money(sum(o.get('total', 0) or 0 for o in group))})?\n\n"
+                          f"New {store} emails will be left out too. You can bring any of them back from  {REMOVED_CHIP}."):
+            return
+        for o in group:
+            o["hidden"] = True
+            o["edited"] = True
+        meta = pur["data"].setdefault("_meta", {})
+        meta["removed_stores"] = sorted(set(meta.get("removed_stores", [])) | {store})
+        save_purchases()
+        pur.update(store="All", sel=None)
+        refresh_purchases()
+        show_order()
 
     def build_chips():
         for w in p_chips.winfo_children():
@@ -3052,13 +3169,22 @@ def run_gui():
             if not o.get("hidden"):
                 counts[o.get("store", "Other")] = counts.get(o.get("store", "Other"), 0) + 1
         names = ["All"] + sorted(counts, key=lambda s: (s != "Pokémon Center", -counts[s], s))
+        if pur["store"] not in names and pur["store"] != REMOVED_CHIP:
+            pur["store"] = "All"
+        n_removed = sum(1 for o in orders().values() if o.get("hidden") and not o.get("cancelled"))
+        if pur["store"] not in ("All", REMOVED_CHIP):   # packed first so it never gets squeezed off the row
+            button(p_chips, f"🗑  Remove all {pur['store']}", "#555B75", lambda s=pur["store"]: remove_store(s),
+                   size=8, pady=3).pack(side="right")
+        if n_removed:
+            counts[REMOVED_CHIP] = n_removed
+            names.insert(0, REMOVED_CHIP)   # packed on the right before the store chips, so it always shows
         for s in names:
-            n = sum(counts.values()) if s == "All" else counts[s]
+            n = sum(v for k, v in counts.items() if k != REMOVED_CHIP) if s == "All" else counts[s]
             on = pur["store"] == s
             b = tk.Label(p_chips, text=f"{'🃏 ' if s == 'Pokémon Center' else ''}{s}  {n}", bg=NEON if on else PANEL,
                          fg=DEEP if on else TEXT, font=(FONT, 9, "bold"), padx=10, pady=4, cursor="hand2",
                          highlightthickness=1, highlightbackground=EDGE)
-            b.pack(side="left", padx=(0, 6))
+            b.pack(side="right" if s == REMOVED_CHIP else "left", padx=(0, 6))
             b.bind("<Button-1>", lambda e, s=s: (pur.update(store=s), refresh_purchases()))
 
     def refresh_purchases(*_):
@@ -3128,7 +3254,10 @@ def run_gui():
             it_table.selection_set("0")
         button(o_btns, "Save", "#2BE38B", save_order, size=9, pady=4).pack(side="left")
         button(o_btns, "＋ Item", "#4D7CFF", add_item, size=9, pady=4).pack(side="left", padx=6)
-        button(o_btns, "🙈 Not a purchase", "#555B75", hide_order, size=9, pady=4).pack(side="right")
+        if o.get("hidden"):
+            button(o_btns, "↩ Restore", "#2BE38B", restore_order, size=9, pady=4).pack(side="right")
+        else:
+            button(o_btns, "🗑 Remove", "#555B75", hide_order, size=9, pady=4).pack(side="right")
 
     def show_item(*_):
         for w in link_row.winfo_children():
@@ -3187,6 +3316,19 @@ def run_gui():
         save_purchases()
         refresh_purchases()
         show_order()
+
+    def restore_order():
+        o = orders().get(pur["sel"] or "")
+        if o:
+            o["hidden"] = False
+            o["cancelled"] = False
+            o["edited"] = True
+            meta = pur["data"].setdefault("_meta", {})
+            if o.get("store") in meta.get("removed_stores", []):   # you want this store again
+                meta["removed_stores"] = [x for x in meta["removed_stores"] if x != o.get("store")]
+            save_purchases()
+            refresh_purchases()
+            show_order()
 
     def hide_order():
         o = orders().get(pur["sel"] or "")
