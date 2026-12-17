@@ -40,7 +40,7 @@ try:
 except Exception:  # pragma: no cover
     keyring = None
 
-VERSION = "5.6"
+VERSION = "5.7"
 KEEP_DAYS = 14  # only emails/parcels from the last 2 weeks onwards
 APP_NAME = "SID's Sorting Center"
 UPDATE_REPO = "sidsheikh239/sids-sorting-center"   # where "Check for updates" looks (public GitHub repo)
@@ -1849,6 +1849,15 @@ class Tracker:
         shipping = sum(1 for subj, b, d in emails if (classify(subj, b) or ("",))[0] == "Shipped")
         self.notify("info", f"{shipping} shipping emails, {len(emails) - shipping} other Pokémon Center emails")
         status_emails = []
+        cutoff = time.time() - KEEP_DAYS * 86400
+        archived = set(load_json(ARCHIVE_FILE, {}))   # already moved to History: never add these back
+
+        def too_old(p) -> bool:
+            try:
+                return datetime.fromisoformat(p.shipped_at).timestamp() < cutoff
+            except (TypeError, ValueError):
+                return False
+
         for subject, body, date_iso in emails:
             kind = classify(subject, body)
             if kind and kind[0] == "Shipped":
@@ -1858,6 +1867,8 @@ class Tracker:
                 for p in found:
                     if p.tracking in self.removed:   # you removed this one
                         continue
+                    if p.tracking not in self.parcels and (p.tracking in archived or too_old(p)):
+                        continue   # in History already (the mail search reaches back a day further than the cut-off)
                     if not p.name:
                         self.notify("error", f"Couldn't read the shipping address in '{subject}' ({local_time(date_iso)})")
                     old = self.parcels.get(p.tracking)
@@ -1888,7 +1899,6 @@ class Tracker:
                 self._advance(self.parcels[t], stage, detail, date_iso, cfg)
 
         # Parcels that shipped more than KEEP_DAYS ago move to the History tab
-        cutoff = time.time() - KEEP_DAYS * 86400
         old = []
         for t, p in list(self.parcels.items()):
             try:
